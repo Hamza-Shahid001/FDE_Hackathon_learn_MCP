@@ -1,0 +1,4 @@
+BETTER_AUTH_URL=http://localhost:8787
+# Generate a secret with: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+# Paste the output after BETTER_AUTH_SECRET= in .dev.vars (copy this file to .dev.vars first). Never commit the real value.
+BETTER_AUTH_SECRET=

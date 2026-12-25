@@ -25,3 +25,7 @@ hyperdrive.json
 # Python caches from the bootcamp skills
 __pycache__/
 *.pyc
+
+
+oauth-test.mjs
+oauth-state.json
