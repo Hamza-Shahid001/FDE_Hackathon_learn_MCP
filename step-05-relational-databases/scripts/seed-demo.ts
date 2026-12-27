@@ -1,5 +1,6 @@
 // Copies the demo company (org_id 'demo-company') into another company, so a signed-in account sees
-// sample data. Rows already copied are skipped, so running it twice changes nothing.
+// sample data, including the flat sheet the comparison reads. Rows already copied are skipped,
+// so running it twice changes nothing.
 // Run from the step folder: npm run db:seed -- <orgId>
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -50,6 +51,15 @@ export async function seedDemo(client: pg.ClientBase, orgId: string) {
 			 join products p on p.org_id = $1 and p.name = dp.name
 			 where i.org_id = 'demo-company'
 			 on conflict do nothing`,
+			[orgId],
+		);
+		// The flat sheet has no key to skip duplicates on, so copy it only into a company that has none yet.
+		await client.query(
+			`insert into staging.flat_sales (org_id, order_no, order_date, customer_name, customer_email, customer_city, product_name, category, unit_price_pkr, quantity)
+			 select $1, order_no, order_date, customer_name, customer_email, customer_city, product_name, category, unit_price_pkr, quantity
+			 from staging.flat_sales
+			 where org_id = 'demo-company'
+			   and not exists (select 1 from staging.flat_sales where org_id = $1)`,
 			[orgId],
 		);
 		await client.query("commit");

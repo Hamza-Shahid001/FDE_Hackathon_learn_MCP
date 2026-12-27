@@ -7,34 +7,48 @@ const page = (title: string, body: string) => `<!doctype html>
 
 export const signInPage = () =>
 	page(
-		"Sign in to Learn MCP Notes",
+		"Sign in to Learn MCP Sales",
 		`<form id="f"><input name="email" type="email" placeholder="Email" required>
 <input name="password" type="password" placeholder="Password" required>
-<button>Sign in</button></form><p id="err"></p>
+<button>Sign in</button></form>
+<h2 style="font-size:1.1rem">New here?</h2>
+<form id="s"><input name="name" placeholder="Name" required>
+<input name="email" type="email" placeholder="Email" required>
+<input name="password" type="password" placeholder="Password (8+ characters)" minlength="8" required>
+<button>Create account</button></form><p id="err"></p>
 <script>
-document.getElementById("f").onsubmit = async (e) => {
-  e.preventDefault();
-  const form = new FormData(e.target);
-  const res = await fetch("/api/auth/sign-in/email", {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email: form.get("email"), password: form.get("password") }),
-  });
-  if (!res.ok) { document.getElementById("err").textContent = "Sign-in failed. Check your email and password."; return; }
+// Both forms end the same way: the account is signed in, then the pending authorization continues.
+async function finish(res, failure) {
+  if (!res.ok) { document.getElementById("err").textContent = failure; return; }
   const cont = await fetch("/api/auth/oauth2/continue", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ oauth_query: location.search.slice(1) }),
   });
   const next = await cont.json();
   location.href = next.url ?? "/";
+}
+const post = (path, body) => fetch(path, {
+  method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+});
+document.getElementById("f").onsubmit = async (e) => {
+  e.preventDefault();
+  const form = new FormData(e.target);
+  const res = await post("/api/auth/sign-in/email", { email: form.get("email"), password: form.get("password") });
+  await finish(res, "Sign-in failed. Check your email and password.");
+};
+document.getElementById("s").onsubmit = async (e) => {
+  e.preventDefault();
+  const form = new FormData(e.target);
+  const res = await post("/api/auth/sign-up/email", { name: form.get("name"), email: form.get("email"), password: form.get("password") });
+  await finish(res, "Could not create the account. The email may already be in use, or the password is shorter than 8 characters.");
 };
 </script>`,
 	);
 
-// Lets the signed-in user pick a company, or create one, before consent.
 export const companyPage = () =>
 	page(
 		"Choose your company",
-		`<p>Pick the company this connection should use. Notes and member lists stay inside it.</p>
+		`<p>Pick the company this connection should use. Sales data and member lists stay inside it.</p>
 <div id="list"></div>
 <form id="new"><input name="name" placeholder="New company name" required>
 <button>Create and use</button></form><p id="err"></p>
@@ -82,8 +96,8 @@ load();
 
 export const consentPage = () =>
 	page(
-		"Allow access to your notes?",
-		`<p>An app is asking to read and change your notes in the company you chose.</p>
+		"Allow access to your sales data?",
+		`<p>An app is asking to read sales data in the company you chose.</p>
 <button id="yes">Allow</button><button id="no">Deny</button>
 <script>
 const send = async (accept) => {

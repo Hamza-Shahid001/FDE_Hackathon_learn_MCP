@@ -1,23 +1,22 @@
-import { McpServer, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
+import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { verifyMcpRequest, createAuth, listCompanyMembers, type Caller } from "./auth";
+import { withClient } from "./db";
+import { COMPARISON, QUESTIONS, SCHEMA_COLUMNS_SQL, SCHEMA_CONSTRAINTS_SQL, type QuestionName } from "./queries";
 import { companyPage, consentPage, signInPage } from "./pages";
 
-// One MCP handler per user and scope set, kept in memory. Notes live in the NOTES
-// KV namespace, keyed by user, so users never see each other's notes.
-// ponytail: handler cache is per isolate. Notifications reach only this isolate's open streams; add a shared channel if clients miss updates.
+// One MCP handler per user and scope set, kept in memory. The tools hold no data themselves:
+// every answer is read from Neon for the caller's company on each call.
+// ponytail: handler cache is per isolate. Add a shared channel if clients need change notifications.
 const handlers = new Map<string, ReturnType<typeof createMcpHandler>>();
 export function handlerFor(caller: Caller) {
 	const key = `${caller.orgId} ${caller.userId} ${caller.role} ${caller.scopes.join(" ")}`;
 	let handler = handlers.get(key);
 	if (!handler) {
-		const created = createMcpHandler(() =>
-			createServer(caller, () => created.notify.resourcesChanged()),
-		);
-		handlers.set(key, created);
-		handler = created;
+		handler = createMcpHandler(() => createServer(caller));
+		handlers.set(key, handler);
 	}
 	return handler;
 }
@@ -26,28 +25,7 @@ function scopeMessage(scope: string) {
 	return `This connection was not granted ${scope}. Sign in again and approve it on the consent page.`;
 }
 
-const CATEGORIES = ["idea", "todo", "meeting", "reference"] as const;
-const Category = z.enum(CATEGORIES, {
-	error: "category must be one of: idea, todo, meeting, reference",
-});
-
-interface Note {
-	id: string;
-	title: string;
-	body: string;
-	category: (typeof CATEGORIES)[number];
-	createdAt: string;
-}
-
-const NoteId = z
-	.string({ error: "id is required: pass the id returned by create_note or list_notes" })
-	.min(1, "id cannot be empty: pass the id returned by create_note or list_notes")
-	.max(64, "id is too long: note ids are at most 64 characters");
-
-// Every note key starts with the company and the user, so a token can only reach its own notes.
-export const notePrefix = (caller: Pick<Caller, "orgId" | "userId">) =>
-	`org:${caller.orgId}:user:${caller.userId}:note:`;
-export const keyFor = (caller: Pick<Caller, "orgId" | "userId">, id: string) => notePrefix(caller) + id;
+const QUESTION_NAMES = Object.keys(QUESTIONS) as [QuestionName, ...QuestionName[]];
 
 // Only company admins may list members. Returns the 403-style error for anyone else.
 export function adminDenial(caller: Pick<Caller, "role">) {
@@ -67,9 +45,8 @@ function errorResult(text: string) {
 	return { content: [{ type: "text" as const, text }], isError: true };
 }
 
-// Wraps a tool so that a storage failure (KV unavailable, stored data unreadable)
-// comes back as a recoverable tool error rather than an internal server error.
-// Expected cases like "note not found" are returned directly by each tool.
+// Wraps a tool so that a database failure comes back as a recoverable tool error
+// rather than an internal server error.
 function guard<A, R>(action: string, run: (args: A) => Promise<R>) {
 	return async (args: A) => {
 		try {
@@ -77,197 +54,149 @@ function guard<A, R>(action: string, run: (args: A) => Promise<R>) {
 		} catch (error) {
 			console.error(`${action} failed`, error);
 			return errorResult(
-				`Could not ${action}: the notes storage did not respond. This is usually temporary, so call the same tool once more. If it fails again, tell the user the notes are unavailable right now.`,
+				`Could not ${action}: the database did not respond. This is usually temporary, so call the same tool once more. If it fails again, tell the user the sales data is unavailable right now.`,
 			);
 		}
 	};
 }
 
-function createServer(caller: Caller, notifyChanged: () => void): McpServer {
+// pg returns bigint and count results as strings. Whole-number strings become numbers for the model.
+function plain(rows: Record<string, unknown>[]) {
+	return rows.map((row) =>
+		Object.fromEntries(
+			Object.entries(row).map(([key, value]) => [key, typeof value === "string" && /^-?\d+$/.test(value) ? Number(value) : value]),
+		),
+	);
+}
+
+function createServer(caller: Caller): McpServer {
 	const scopes = caller.scopes;
 	const server = new McpServer({ name: "learn-mcp-step-05", version: "1.0.0" });
+	const canRead = () => scopes.includes("sales:read");
 
 	server.registerTool(
-		"list_notes",
+		"describe_schema",
 		{
-			title: "List Notes",
+			title: "Describe the Sales Schema",
 			description:
-				"List saved notes as id, title and category. Call this first when the user asks what notes they have, or to find a note's id before calling get_note or delete_note. Pass `category` to list only one category. Returns at most `limit` notes, and does not include note bodies.",
-			inputSchema: z.object({
-				limit: z
-					.number({ error: "limit must be a whole number from 1 to 50" })
-					.int("limit must be a whole number from 1 to 50")
-					.min(1, "limit must be at least 1")
-					.max(50, "limit must be 50 or less")
-					.optional()
-					.describe("How many notes to return, from 1 to 50. Defaults to 20."),
-				category: Category.optional().describe("Only list notes in this category"),
-			}),
+				"List the tables, columns and keys of the sales database: the normalized tables and the flat staging sheet. Use this when the user asks how the data is organised, or to check a column name before explaining a design. It returns structure only, never sales figures.",
+			inputSchema: z.object({}),
 			outputSchema: z.object({
-				count: z.number().int(),
-				notes: z.array(z.object({ id: z.string(), title: z.string(), category: Category })),
-			}),
-			annotations: { readOnlyHint: true },
-		},
-		guard("list notes", async ({ limit = 20, category }) => {
-				if (!scopes.includes("notes:read")) return errorResult(scopeMessage("notes:read"));
-			const listed = await env.NOTES.list({ prefix: notePrefix(caller), limit: 100 });
-			const notes: { id: string; title: string; category: (typeof CATEGORIES)[number] }[] = [];
-			for (const key of listed.keys) {
-				if (notes.length >= limit) break;
-				const note = await env.NOTES.get<Note>(key.name, "json");
-				if (note && (!category || note.category === category))
-					notes.push({ id: note.id, title: note.title, category: note.category });
-			}
-			const lines = notes.map((note) => `- ${note.title} (${note.category}, id ${note.id})`);
-			const summary =
-				notes.length === 0
-					? "No notes saved yet."
-					: `Found ${notes.length} note(s):\n${lines.join("\n")}`;
-			return okResult(summary, { count: notes.length, notes });
-		}),
-	);
-
-	server.registerTool(
-		"get_note",
-		{
-			title: "Get Note",
-			description:
-				"Return the full text of one note by its id. Use this when the user asks to read, open or quote a specific note. If you only have a title, call list_notes first to find the id.",
-			inputSchema: z.object({
-				id: NoteId.describe("The note id returned by create_note or list_notes"),
-			}),
-			outputSchema: z.object({
-				id: z.string(),
-				title: z.string(),
-				body: z.string(),
-				category: Category,
-				createdAt: z.string(),
-			}),
-			annotations: { readOnlyHint: true },
-		},
-		guard("read the note", async ({ id }) => {
-				if (!scopes.includes("notes:read")) return errorResult(scopeMessage("notes:read"));
-			const note = await env.NOTES.get<Note>(keyFor(caller, id), "json");
-			if (!note) {
-				return errorResult(
-					`No note has the id ${id}. Call list_notes to find the id of the note you want.`,
-				);
-			}
-			return okResult(`Note "${note.title}" (${note.category}): ${note.body}`, { ...note });
-		}),
-	);
-
-	server.registerTool(
-		"create_note",
-		{
-			title: "Create Note",
-			description:
-				"Save a new note with a title, body and category. Use this when the user asks to remember, save or write something down. Choose the category as follows: idea for a thought to revisit, todo for an action to do, meeting for meeting notes, reference for facts to keep. Returns the new note's id.",
-			inputSchema: z.object({
-				title: z
-					.string({ error: "title is required and must be text" })
-					.min(1, "title cannot be empty: give the note a short title")
-					.max(100, "title is too long: keep it to 100 characters or fewer"),
-				body: z
-					.string({ error: "body is required and must be text" })
-					.min(1, "body cannot be empty: write the note text")
-					.max(
-						2000,
-						"body is too long: keep it to 2000 characters or fewer, or split it into two notes",
-					),
-				category: Category.optional().describe(
-					"idea, todo, meeting or reference. Defaults to reference.",
+				tables: z.array(
+					z.object({
+						schema: z.string(),
+						name: z.string(),
+						columns: z.array(z.object({ name: z.string(), type: z.string(), nullable: z.boolean() })),
+						constraints: z.array(z.object({ name: z.string(), kind: z.string(), definition: z.string() })),
+					}),
 				),
 			}),
-			outputSchema: z.object({ id: z.string(), title: z.string(), category: Category }),
-			annotations: { readOnlyHint: false, destructiveHint: false },
+			annotations: { readOnlyHint: true },
 		},
-		guard("save the note", async ({ title, body, category = "reference" }) => {
-				if (!scopes.includes("notes:write")) return errorResult(scopeMessage("notes:write"));
-			const note: Note = {
-				id: crypto.randomUUID(),
-				title,
-				body,
-				category,
-				createdAt: new Date().toISOString(),
+		guard("describe the schema", async () => {
+			if (!canRead()) return errorResult(scopeMessage("sales:read"));
+			const { columns, constraints } = await withClient(env, async (c) => ({
+				columns: (await c.query<{ table_schema: string; table_name: string; column_name: string; data_type: string; is_nullable: string }>(SCHEMA_COLUMNS_SQL)).rows,
+				constraints: (await c.query<{ table_schema: string; table_name: string; name: string; kind: string; definition: string }>(SCHEMA_CONSTRAINTS_SQL)).rows,
+			}));
+			const tables = new Map<string, { schema: string; name: string; columns: { name: string; type: string; nullable: boolean }[]; constraints: { name: string; kind: string; definition: string }[] }>();
+			const tableFor = (schema: string, name: string) => {
+				const key = `${schema}.${name}`;
+				let table = tables.get(key);
+				if (!table) {
+					table = { schema, name, columns: [], constraints: [] };
+					tables.set(key, table);
+				}
+				return table;
 			};
-			await env.NOTES.put(keyFor(caller, note.id), JSON.stringify(note));
-			notifyChanged();
-			return okResult(`Created note "${note.title}" (${note.category}) with id ${note.id}.`, {
-				id: note.id,
-				title: note.title,
-				category: note.category,
-			});
+			for (const row of columns) {
+				tableFor(row.table_schema, row.table_name).columns.push({ name: row.column_name, type: row.data_type, nullable: row.is_nullable === "YES" });
+			}
+			for (const row of constraints) {
+				tableFor(row.table_schema, row.table_name).constraints.push({ name: row.name, kind: row.kind, definition: row.definition });
+			}
+			const list = [...tables.values()];
+			const summary = list.map((t) => `- ${t.schema}.${t.name}: ${t.columns.map((c) => c.name).join(", ")}`).join("\n");
+			return okResult(`${list.length} tables:\n${summary}`, { tables: list });
 		}),
 	);
 
 	server.registerTool(
-		"delete_note",
+		"answer_business_question",
 		{
-			title: "Delete Note",
+			title: "Answer a Sales Question",
 			description:
-				"Permanently delete one note by its id. Use this only when the user clearly asks to delete a specific note. The deletion cannot be undone, so confirm the note's title with the user first if you are not sure which note they mean.",
+				"Answer one of ten fixed sales questions for the signed-in user's company. Names: monthly_revenue, top_products, best_customers, revenue_by_category, orders_by_month, average_order_value, repeat_customers, units_sold_by_product, sales_by_city, largest_orders. Pass only one of those names; you cannot pass SQL. Use this for any question about sales totals, customers, products, cities or orders.",
 			inputSchema: z.object({
-				id: NoteId.describe("The note id returned by create_note or list_notes"),
+				question: z.enum(QUESTION_NAMES).describe("Which of the ten questions to answer"),
 			}),
-			outputSchema: z.object({ deleted: z.string() }),
-			annotations: { readOnlyHint: false, destructiveHint: true },
+			outputSchema: z.object({
+				question: z.string(),
+				title: z.string(),
+				rows: z.array(z.record(z.string(), z.unknown())),
+			}),
+			annotations: { readOnlyHint: true },
 		},
-		guard("delete the note", async ({ id }) => {
-				if (!scopes.includes("notes:write")) return errorResult(scopeMessage("notes:write"));
-			const existing = await env.NOTES.get(keyFor(caller, id));
-			if (existing === null) {
-				return errorResult(
-					`No note has the id ${id}, so nothing was deleted. Call list_notes to check the id.`,
-				);
-			}
-			await env.NOTES.delete(keyFor(caller, id));
-			notifyChanged();
-			return okResult(`Deleted note ${id}.`, { deleted: id });
+		guard("answer the question", async ({ question }: { question: QuestionName }) => {
+			if (!canRead()) return errorResult(scopeMessage("sales:read"));
+			const fixed = QUESTIONS[question];
+			const result = await withClient(env, (c) => c.query(fixed.sql, [caller.orgId]));
+			const rows = plain(result.rows);
+			const summary =
+				rows.length === 0 ? `${fixed.title}: no sales yet.` : `${fixed.title}:\n${rows.map((row) => JSON.stringify(row)).join("\n")}`;
+			return okResult(summary, { question, title: fixed.title, rows });
 		}),
 	);
 
-	// ponytail: list callback reads the first 100 keys, like list_notes. Add a cursor when notes outgrow that.
-	const noteTemplate = new ResourceTemplate("note://{id}", {
-		list: async () => {
-			if (!scopes.includes("notes:read")) return { resources: [] };
-			const listed = await env.NOTES.list({ prefix: notePrefix(caller), limit: 100 });
-			const resources: { uri: string; name: string; description: string; mimeType: string }[] = [];
-			for (const key of listed.keys) {
-				const note = await env.NOTES.get<Note>(key.name, "json");
-				if (note) {
-					resources.push({
-						uri: `note://${note.id}`,
-						name: note.title,
-						description: note.category,
-						mimeType: "text/plain",
+	server.registerTool(
+		"compare_designs",
+		{
+			title: "Compare One Question on the Flat Sheet and the Normalized Tables",
+			description:
+				"Run one of the ten sales questions against the flat spreadsheet and against the normalized tables, then report whether the two answers match and which anomalies the flat sheet has. Use this when the user asks why the old spreadsheet gave different numbers, or why normalization matters. Pass a name from the same list as answer_business_question; you cannot pass SQL.",
+			inputSchema: z.object({
+				question: z.enum(QUESTION_NAMES).describe("Which of the ten questions to compare"),
+			}),
+			outputSchema: z.object({
+				question: z.string(),
+				title: z.string(),
+				flatRows: z.array(z.record(z.string(), z.unknown())),
+				normalizedRows: z.array(z.record(z.string(), z.unknown())),
+				sameAnswer: z.boolean(),
+				anomalies: z.array(z.object({ check: z.string(), flat: z.number().int(), normalized: z.number().int() })),
+			}),
+			annotations: { readOnlyHint: true },
+		},
+		guard("compare the designs", async ({ question }: { question: QuestionName }) => {
+			if (!canRead()) return errorResult(scopeMessage("sales:read"));
+			const fixed = QUESTIONS[question];
+			const { flat, normalized, anomalies } = await withClient(env, async (c) => {
+				const flatResult = await c.query(fixed.flat, [caller.orgId]);
+				const normalizedResult = await c.query(fixed.sql, [caller.orgId]);
+				const counts: { check: string; flat: number; normalized: number }[] = [];
+				for (const item of COMPARISON) {
+					counts.push({
+						check: item.check,
+						flat: Number((await c.query(item.flat, [caller.orgId])).rows[0].count),
+						normalized: Number((await c.query(item.normalized, [caller.orgId])).rows[0].count),
 					});
 				}
-			}
-			return { resources };
-		},
-	});
-
-	server.registerResource(
-		"note",
-		noteTemplate,
-		{ title: "Note", description: "One saved note, as its body text", mimeType: "text/plain" },
-		async (_uri, variables) => {
-			if (!scopes.includes("notes:read")) throw new Error(scopeMessage("notes:read"));
-			const id = String(variables.id);
-			const note = await env.NOTES.get<Note>(keyFor(caller, id), "json");
-			if (!note) throw new ResourceNotFoundError(`note://${id}`, `No note has the id ${id}.`);
-			return {
-				contents: [
-					{
-						uri: `note://${id}`,
-						mimeType: "text/plain",
-						text: `# ${note.title}\n\nCategory: ${note.category}\n\n${note.body}`,
-					},
-				],
-			};
-		},
+				return { flat: flatResult.rows, normalized: normalizedResult.rows, anomalies: counts };
+			});
+			const flatRows = plain(flat);
+			const normalizedRows = plain(normalized);
+			const sameAnswer = JSON.stringify(flatRows) === JSON.stringify(normalizedRows);
+			const verdict = sameAnswer ? "The two answers match." : "The two answers differ.";
+			const lines = anomalies.map((a) => `- ${a.check}: flat ${a.flat}, normalized ${a.normalized}`).join("\n");
+			return okResult(`${fixed.title}: ${verdict}\nAnomalies:\n${lines}`, {
+				question,
+				title: fixed.title,
+				flatRows,
+				normalizedRows,
+				sameAnswer,
+				anomalies,
+			});
+		}),
 	);
 
 	server.registerTool(
@@ -295,35 +224,11 @@ function createServer(caller: Caller, notifyChanged: () => void): McpServer {
 		}),
 	);
 
-	server.registerPrompt(
-		"summarize_notes",
-		{
-			title: "Summarize Notes",
-			description: "Summarize your saved notes, optionally only those in one category.",
-			argsSchema: z.object({
-				category: Category.optional().describe("Only summarize notes in this category"),
-			}),
-		},
-		({ category }) => ({
-			messages: [
-				{
-					role: "user" as const,
-					content: {
-						type: "text" as const,
-						text: category
-							? `Summarize my saved ${category} notes. Call list_notes with category ${category}, then call get_note for each. Group the summary by note.`
-							: "Summarize my saved notes. Call list_notes, then call get_note for each note. Group the summary by category.",
-					},
-				},
-			],
-		}),
-	);
-
 	return server;
 }
 
 // Routes: auth endpoints and sign-in/consent pages are public; /mcp requires a
-// bearer token issued by this server for the notes resource.
+// bearer token issued by this server for the sales scope.
 export default {
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
@@ -341,7 +246,7 @@ export default {
 			return Response.json({
 				resource: `${url.origin}/mcp`,
 				authorization_servers: [`${url.origin}/api/auth`],
-				scopes_supported: ["notes:read", "notes:write"],
+				scopes_supported: ["sales:read"],
 				bearer_methods_supported: ["header"],
 			});
 		}
@@ -369,7 +274,7 @@ function unauthorized(origin: string, error: unknown) {
 	return Response.json(
 		{
 			error: "unauthorized",
-			error_description: "Sign in to use these notes.",
+			error_description: "Sign in to use these sales tools.",
 			resource_metadata: resourceMetadata,
 		},
 		{

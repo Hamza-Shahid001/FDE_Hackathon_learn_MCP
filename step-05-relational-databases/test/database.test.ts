@@ -78,6 +78,8 @@ describe("seeding a company", () => {
 			await seedDemo(c, "seed-check-org");
 			expect(await count(c, "orders", "seed-check-org")).toBe(168);
 			expect(await count(c, "order_items", "seed-check-org")).toBe(298);
+			const flat = await c.query("select count(*)::int as n from staging.flat_sales where org_id = 'seed-check-org'");
+			expect(flat.rows[0].n).toBe(317);
 			expect(await count(c, "orders", "demo-company")).toBe(168);
 		});
 	});

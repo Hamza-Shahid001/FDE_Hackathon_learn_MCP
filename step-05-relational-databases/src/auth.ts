@@ -7,7 +7,7 @@ import { env } from "cloudflare:workers";
 import { Kysely } from "kysely";
 import { D1Dialect } from "kysely-d1";
 
-export const SCOPES = ["notes:read", "notes:write"];
+export const SCOPES = ["sales:read"];
 
 // Who is calling a tool. Every field comes from the verified access token or from the
 // member table, never from a tool argument.
